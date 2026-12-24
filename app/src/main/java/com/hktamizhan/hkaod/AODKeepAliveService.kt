@@ -83,7 +83,7 @@ class AODKeepAliveService : Service() {
     private fun buildNotification(): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java),
+            Intent.makeMainActivity(android.content.ComponentName(this, SplashActivity::class.java)),
             PendingIntent.FLAG_IMMUTABLE
         )
 

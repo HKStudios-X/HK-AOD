@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Android signing keys
+*.jks
+*.keystore
+/signing/key.properties
+key.properties
+
+/HANDOFF.md

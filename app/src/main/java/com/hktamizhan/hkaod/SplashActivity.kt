@@ -1,66 +1,56 @@
 package com.hktamizhan.hkaod
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.view.WindowInsets
-import android.view.WindowManager
-import android.widget.VideoView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import com.airbnb.lottie.LottieAnimationView
 
 class SplashActivity : AppCompatActivity() {
-
-    // Guards against navigating twice (completion + error/fallback racing).
+    private lateinit var intro: LottieAnimationView
     private var navigated = false
+    private val timeout = Runnable { goToMain() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-        val isFirstRun = prefs.getBoolean("isFirstRun", true)
-        if (!isFirstRun) {
-            goToMain()
-            return
-        }
-        if (!isTaskRoot && intent.hasCategory(Intent.CATEGORY_LAUNCHER) &&
-            intent.action != null && intent.action == Intent.ACTION_MAIN) {
+        // Launching from the home screen again should resume an existing task.
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN &&
+            intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+        ) {
             finish()
             return
         }
-
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_splash)
-
-
-        window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.hide(WindowInsets.Type.statusBars())
-        }
-
-        val videoView = findViewById<VideoView>(R.id.videoView)
-        val videoPath = "android.resource://" + packageName + "/" + R.raw.intro
-        val uri = Uri.parse(videoPath)
-
-        // If the intro can't play (unsupported codec, corrupt file, ...) or
-        // never finishes, the user must never be stuck on a black screen.
-        // A hard fallback closes the splash no matter what happens.
-        Handler(Looper.getMainLooper()).postDelayed({ goToMain() }, 30_000L)
-
-        videoView.setOnCompletionListener { goToMain() }
-        videoView.setOnErrorListener { _, _, _ ->
-            goToMain()
-            true
-        }
-        videoView.setVideoURI(uri)
-        videoView.start()
+        intro = findViewById(R.id.introAnimation)
+        WindowCompat.getInsetsController(window, intro).hide(WindowInsetsCompat.Type.systemBars())
+        intro.setFailureListener { goToMain() }
+        intro.addAnimatorListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) = goToMain()
+        })
+        intro.postDelayed(timeout, 10_000L)
+        intro.setAnimation(R.raw.hk_aod_jjk)
+        intro.repeatCount = 0
+        intro.playAnimation()
     }
 
     private fun goToMain() {
-        if (navigated) return
+        if (navigated || isFinishing || isDestroyed) return
         navigated = true
-        getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-            .edit().putBoolean("isFirstRun", false).apply()
+        intro.removeCallbacks(timeout)
         startActivity(Intent(this, MainActivity::class.java))
         finish()
+    }
+
+    override fun onDestroy() {
+        if (::intro.isInitialized) {
+            intro.removeCallbacks(timeout)
+            intro.removeAllAnimatorListeners()
+            intro.cancelAnimation()
+        }
+        super.onDestroy()
     }
 }

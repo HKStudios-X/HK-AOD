@@ -1,5 +1,30 @@
 # Release Notes
 
+## v2.0.0
+
+- Keep charging intel visible while locked and plugged in with the new optional switch under Display → Charging page. After browsing another page, the display timeout returns to Charging.
+- AOD brightness follows the phone by default. Choose a manual level from 1% to 100% under Display without changing system brightness.
+
+- Swipe on the AOD between the clock with charging information, the music player, the notification stack and the charging page. The old page icons at the bottom of the AOD are gone — swiping is the only page switch.
+- New setting under Display → Music page: "Music first when playing" opens the music page instead of the clock when a wake gesture happens while music is playing.
+- Choose from four animated music styles under Display.
+- Show animated incoming notifications with message content hidden by default.
+- Answer or decline supported incoming calls from the AOD after granting access.
+
+- Play the HK AOD Lottie intro on each fresh launch.
+- Use Material 3 navigation for Home, Display, Motion and About.
+- Add a developer profile under About → About me.
+- Detect lift by tracking tilt and shake by counting horizontal reversals. Both use the accelerometer.
+- Restore wave-to-wake using the proximity sensor. Single-tap wake remains off.
+- Global pocket detection: a sustained 800 ms proximity cover hides the AOD, ignores wake gestures and notification/call takeovers, and locks a locked screen; taking the phone out wakes the AOD again. Position settings now cover every AOD screen (clock, music, notifications, charging, incoming notification and incoming call).
+- Dismissing an incoming-notification preview or a declined/missed call screen now turns the display off instead of returning to the clock or music page ("View stack" still opens the notification list). Charging-only always-on returns to Charging after a preview.
+- New "Alert preview time" setting (Display → Notifications page) adjusts how long an incoming-notification preview stays on screen, from 2 to 30 seconds.
+- New app icon: red eclipse ring with the HKAOD wordmark on black.
+- The Charging page opens first while plugged in. Choose Power Core, Cells, Circuit or Wireless under Display → Charging page. These four new animations have their own picker and leave the music setting unchanged.
+- Wave and pocket detection share the proximity sensor. HK AOD now measures cover time with a monotonic clock and handles 800–999 ms releases when both features are enabled.
+- Show the actual accessibility service connection and instructions for reconnecting.
+- Add automatic calibration for lift and shake thresholds, with a reset option.
+
 ## v1.0.0 — Initial Release
 
 **First public release of HK AOD — a gesture-based Always-On Display for Android.**

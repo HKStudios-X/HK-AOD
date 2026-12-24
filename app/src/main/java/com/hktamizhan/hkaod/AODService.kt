@@ -2,7 +2,11 @@ package com.hktamizhan.hkaod
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.app.Notification
+import android.Manifest
+import android.content.pm.PackageManager
+import android.telecom.TelecomManager
+import android.telecom.VideoProfile
+import android.telephony.TelephonyManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -16,8 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.service.notification.NotificationListenerService
-import android.service.notification.StatusBarNotification
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
@@ -36,8 +39,6 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlin.math.abs
-import kotlin.math.sqrt
 
 class AODService : AccessibilityService(), SensorEventListener {
 
@@ -45,95 +46,40 @@ class AODService : AccessibilityService(), SensorEventListener {
     companion object {
         private var instance: AODService? = null
         fun getService(): AODService? = instance
+        private val _connected = MutableStateFlow(false)
+        val connected: StateFlow<Boolean> = _connected
 
-        // Standard gravity in m/s² — the accelerometer magnitude at rest
-        const val GRAVITY = 9.8f
-
-        // How long the proximity sensor must stay covered to count as a pocket
-        // at the default sensitivity (3). Each sensitivity step changes this by
-        // 150 ms: 1 → 1100 ms, 3 → 800 ms, 5 → 500 ms.
-        const val POCKET_CONFIRM_BASE_MS = 800L
-        const val POCKET_CONFIRM_STEP_MS = 150L
-
-        // A cover shorter than the pocket confirmation is a wave. When pocket
-        // detection is off there is no confirmation threshold, so allow a
-        // slightly longer hover before giving up on the wave.
-        const val WAVE_MAX_MS = 900L
-
-        // Call state for future AODCallScreen
+        private val _incomingCall = MutableStateFlow(false)
+        val incomingCall: StateFlow<Boolean> = _incomingCall
         val callState = MutableStateFlow(android.telephony.TelephonyManager.CALL_STATE_IDLE)
 
         // Timestamp of the last call that rang but was never answered.
         // Used by "Call Intel" on the AOD to show a "Missed call" line.
         val missedCallAt = MutableStateFlow(0L)
 
-        // Tap-to-Show: minimum accelerometer impulse (m/s², 3-axis) for a
-        // finger tap on the phone to count. At 200 Hz the real peak of a tap
-        // is captured (at the old 50 Hz most of it fell between samples, so a
-        // higher 1.15 threshold was needed and many taps were missed).
-        const val TAP_SPIKE_BASE = 0.85f
-
-        // Below this the phone counts as resting (sensor noise ≈ 0.02).
-        const val TAP_QUIET_LEVEL = 0.25f
-
-        // The phone must rest this long before a tap is accepted, so
-        // handling / carrying the phone is not mistaken for a tap.
-        const val TAP_MIN_QUIET_MS = 80L
-
-        // Baseline time-constant for the tap detector.
-        const val TAP_BASELINE_TAU_MS = 150f
-
-        // Accelerometer sampling period: 200 Hz.
-        const val ACCEL_SAMPLING_US = 5_000
-
-        // Further taps right after a tap wake are ignored for this long so
-        // the ringing of one tap (or a quick second tap) can't wake again.
-        const val TAP_IGNORE_MS = 1500L
+        // Charger state for the AOD charging page / landing logic. Updated
+        // by the battery receiver and seeded from the sticky broadcast.
+        private val _pluggedIn = MutableStateFlow(false)
+        val pluggedIn: StateFlow<Boolean> = _pluggedIn
     }
 
-    // ─── Sensors ─────────────────────────────────────────────────
     private lateinit var sensorManager: SensorManager
-    private var accelerometer:    Sensor? = null
-    private var proximity:        Sensor? = null
-    private var sensorsRegistered = false
+    private var accelerometer: Sensor? = null
+    private var proximity: Sensor? = null
+    private var detector: MotionDetector? = null
+    private var waveDetector: WaveDetector? = null
 
-    private var lastLiftTriggerTime  = 0L
-    private var lastWaveTriggerTime  = 0L
-    private var lastShakeTriggerTime = 0L
-    private var nearStartTime        = 0L   // when proximity first read "near"
-    private var isCovered            = false  // pocket confirmed (≥800ms cover)
-    private var lastPocketStateChangeTime = 0L
-
-    // Proximity sensors only report a state *change* — there is no second
-    // event while the sensor stays covered. The "covered ≥800 ms" pocket
-    // confirmation therefore cannot be decided inside onSensorChanged; it is
-    // armed as a delayed callback on the "near" event instead.
-    private val pocketHandler = Handler(Looper.getMainLooper())
+    // Pocket detection. The detector (and its pocketed state) deliberately
+    // survives stopSensors()/screen transitions: the phone stays covered
+    // while the screen turns on/off, and the eventual release must still
+    // register. Only the gesture detectors are recreated per screen-off.
+    private var pocketDetector: PocketDetector? = null
     private var pocketConfirmRunnable: Runnable? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var accelSubscribed = false
+    private var proxSubscribed = false
 
-    // ─── Lift-to-wake state ───────────────────────────────────────
-    // Magnitude-based: total acceleration ≈ 9.8 (gravity) at rest in
-    // ANY orientation. A lift = the phone rested long enough, then the
-    // magnitude deviated from gravity and stayed deviated (sustained).
-    private var liftRestStart     = 0L   // when the phone began resting
-    private var liftMoveStart     = 0L   // when sustained movement began
-
-    // ─── Shake-to-wake state ──────────────────────────────────────
-    // Counts rest→movement transitions (oscillation waves). A shake
-    // alternates moving/resting rapidly; ≥3 waves in a burst = shake.
-    private var shakeWaveCount   = 0
-    private var lastShakeWave    = 0L
-    private var wasMoving        = false
-
-    // ─── Wake Lock (for screen wake) ─────────────────────────────
-    private var wakeLock: PowerManager.WakeLock? = null
-
-    // Most phones (e.g. Galaxy A50) only have a *non-wake-up* accelerometer:
-    // once the CPU suspends after screen-off it stops delivering samples, so
-    // tap / lift / shake would never be detected. While the display is off
-    // and one of those gestures is enabled, a partial wake lock keeps the CPU
-    // running. (The proximity sensor is a wake-up sensor, so wave/pocket
-    // don't need this.)
+    // Non-wake-up accelerometers stop delivering samples when the CPU suspends.
     private var cpuWakeLock: PowerManager.WakeLock? = null
 
     // Samsung's own AOD runs as a "dream": on screen timeout DREAMING_STARTED
@@ -152,42 +98,31 @@ class AODService : AccessibilityService(), SensorEventListener {
     private var overlayView:           android.view.View? = null
     private var overlayLifecycleOwner: OverlayLifecycleOwner? = null
 
-    // ─── Tap-to-Show state ────────────────────────────────────────
-    // A switched-off screen cannot report touches to an app, so taps are
-    // recognised from the small shocks they send through the phone: with the
-    // display off and the phone at rest, a sharp, short spike in the
-    // accelerometer magnitude counts as a tap. A single tap shows the AOD.
-    private var lastTapWakeAt       = 0L       // debounce after a tap wake
-    private var tapBx               = 0f       // per-axis low-pass baseline
-    private var tapBy               = 0f
-    private var tapBz               = 0f
-    private var tapLastTs           = 0L       // last sample timestamp (ns); 0 = reseed
-    private var tapQuietSince       = 0L       // when the phone last settled
-    private var lastTapSpikeAt      = 0L       // last accepted spike time
+    // Wait out Samsung's dream-to-screen-off transition and allow the first
+    // proximity sample to arrive. Never wake a phone in use or in a pocket.
+    private fun chargingAllowed() = allowChargingWake(
+        settings().keepChargingPage(pluggedIn.value), isKeyguardLocked(), pocketedNow(),
+        isInCall() || _incomingCall.value, AodNotifications.state.value.arrival != null
+    )
+
+    private val chargingWake = Runnable {
+        if (instance !== this || !chargingAllowed()) return@Runnable
+        if (!isDisplayInteractive()) acquireDisplayWake()
+        startAODOverlay()
+    }
+
+    private fun scheduleChargingPage() {
+        mainHandler.removeCallbacks(chargingWake)
+        if (settings().keepChargingPage(pluggedIn.value)) {
+            mainHandler.postDelayed(chargingWake, 1000L)
+        }
+    }
+
     private var displayInteractive  = true     // kept in sync with screen broadcasts
-    private var isDreaming          = false    // true while in daydream/"Stay awake" mode
-
-    // ─── Notification Repository ──────────────────────────────────
-    data class AODNotification(
-        val id:          Int,
-        val title:       String,
-        val body:        String,
-        val packageName: String,
-        val postTime:    Long = System.currentTimeMillis()
-    ) {
-        /** Globally unique key — `id` alone collides across apps. */
-        val key: String get() = "$packageName/$id"
-    }
-
-    object NotificationRepository {
-        private val _notifications = MutableStateFlow<List<AODNotification>>(emptyList())
-        val notifications: StateFlow<List<AODNotification>> = _notifications
-        fun update(list: List<AODNotification>) { _notifications.value = list }
-    }
 
     // ─── Screen State Receiver ────────────────────────────────────
     // SCREEN_OFF → start AOD overlay + register sensors (if any trigger enabled)
-    // SCREEN_ON  → sensors keep running for next gesture cycle
+    // SCREEN_ON  → stop gesture detection
     // USER_PRESENT (unlocked) → remove overlay, stop sensors
     // DREAMING_STARTED/STOPPED → handle "Stay awake" charging dimmed state
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -197,20 +132,18 @@ class AODService : AccessibilityService(), SensorEventListener {
                 Intent.ACTION_SCREEN_OFF -> {
                     Log.d("HKAOD", "── SCREEN OFF ──")
                     displayInteractive = false
-                    isDreaming = false
-                    val sinceGesture = System.currentTimeMillis() - lastGestureWakeAt
+                    scheduleChargingPage()
+                    val sinceGesture = SystemClock.elapsedRealtime() - lastGestureWakeAt
                     if (lastGestureWakeAt > 0L && sinceGesture < 3_000L) {
                         // Late SCREEN_OFF racing a gesture wake (see
                         // lastGestureWakeAt) — keep the AOD and wake once more.
                         Log.d("HKAOD", "SCREEN OFF ${sinceGesture}ms after gesture wake — re-waking AOD")
                         lastGestureWakeAt = 0L
-                        resetSensorState()
                         registerSensors()
                         acquireDisplayWake()
                         startAODOverlay(force = true)
                     } else {
                         lastGestureWakeAt = 0L
-                        resetSensorState()
                         checkAndStartAODLogic()
                     }
                     updateCpuWakeLock()
@@ -220,29 +153,26 @@ class AODService : AccessibilityService(), SensorEventListener {
                     // Device entered daydream mode (e.g., "Stay awake" while charging).
                     // Treat this like screen-off for AOD purposes: show overlay, register sensors.
                     Log.d("HKAOD", "── DREAMING STARTED ──")
-                    resetSensorState()
-                    isDreaming = true
                     displayInteractive = false
                     checkAndStartAODLogic()
                     updateCpuWakeLock()
                 }
 
                 Intent.ACTION_DREAMING_STOPPED -> {
-                    // Daydream ended — treat as screen on
-                    Log.d("HKAOD", "── DREAMING STOPPED ──")
-                    isDreaming = false
-                    displayInteractive = true
-                    val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-                    if (prefs.getBoolean("ambient_enabled", false)) {
-                        startAODOverlay()
+                    // A dream can end by going fully to sleep. Keep listening in that case.
+                    displayInteractive = isDisplayInteractive()
+                    if (displayInteractive) {
+                        stopSensors()
+                        if (!isInCall() && settings().getBoolean("ambient_enabled", false)) startAODOverlay()
+                        startPocketMonitor()
+                    } else {
+                        checkAndStartAODLogic()
+                        updateCpuWakeLock()
                     }
-                    resetSensorState()
-                    registerSensors()
-                    updateCpuWakeLock()
                 }
 
                 Intent.ACTION_SCREEN_ON -> {
-                    // Display woke (tap, power button or a gesture).
+                    // Display woke (power button or gesture).
                     // Always-On mode keeps its overlay alive — but only while
                     // the device is locked (startAODOverlay checks this), so
                     // devices without a secure lock screen never get the AOD
@@ -250,30 +180,27 @@ class AODService : AccessibilityService(), SensorEventListener {
                     Log.d("HKAOD", "── SCREEN ON ──")
                     displayInteractive = true
                     val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-                    if (prefs.getBoolean("ambient_enabled", false)) {
+                    if ((!isInCall() && prefs.getBoolean("ambient_enabled", false)) || chargingAllowed()) {
                         startAODOverlay()
                     }
-                    resetSensorState()
-                    if (isKeyguardLocked()) {
-                        registerSensors()
-                    } else {
-                        // Not locked (lock-delay grace period, smart lock or
-                        // no lock screen): stop the gesture sensors so nothing
-                        // pops the AOD up while the phone is in use. The
-                        // overlay a gesture just showed is left alone — it
-                        // closes on its timeout or on USER_PRESENT.
-                        stopSensors()
-                    }
-                    updateCpuWakeLock()
+                    stopSensors()
+                    // Global pocket detection keeps watching while the AOD is
+                    // up on a locked screen (startPocketMonitor itself refuses
+                    // to run while unlocked/in use).
+                    startPocketMonitor()
                 }
 
                 Intent.ACTION_USER_PRESENT -> {
                     // Device fully unlocked — remove AOD
+                    mainHandler.removeCallbacks(chargingWake)
                     Log.d("HKAOD", "── USER PRESENT — removing AOD ──")
                     lastGestureWakeAt = 0L
+                    _incomingCall.value = false
+                    AodNotifications.dismiss()
+                    pocketDetector = null
+                    displayInteractive = true
                     removeAODOverlay()
                     stopSensors()
-                    updateCpuWakeLock()
                 }
             }
         }
@@ -285,23 +212,25 @@ class AODService : AccessibilityService(), SensorEventListener {
             val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
             val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
             val plugged = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) > 0
+            if (pluggedIn.value != plugged) {
+                _pluggedIn.value = plugged
+                // A connection change can arrive with the overlay already open.
+                // Only the power transition may start it, never a battery-level tick.
+                overlayView?.keepScreenOn = settings().keepChargingPage(plugged)
+                scheduleChargingPage()
+            }
             if (level < 0 || scale <= 0) return
             BatteryDrainTracker.onBatteryChanged(context, level * 100 / scale, plugged)
         }
     }
 
     // ─── CPU wake lock for accelerometer gestures ────────────────
-    private fun needsAccelerometerWhileOff(): Boolean {
-        val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-        return prefs.getBoolean("tap_enabled", true) ||
-            prefs.getBoolean("lift_enabled", false) ||
-            prefs.getBoolean("shake_enabled", false)
-    }
-
-    // Held only while the display is off, sensors are running and an
-    // accelerometer gesture is enabled. Re-evaluated on every screen change.
     private fun updateCpuWakeLock() {
-        val want = !displayInteractive && sensorsRegistered && needsAccelerometerWhileOff()
+        val pocketListening = pocketEnabled() && proxSubscribed
+        val want = !displayInteractive && (
+            (detector != null && accelerometer?.isWakeUpSensor == false) ||
+            ((waveDetector != null || pocketListening) && proximity?.isWakeUpSensor == false)
+        )
         val held = cpuWakeLock?.isHeld == true
         if (want && !held) {
             try {
@@ -311,7 +240,7 @@ class AODService : AccessibilityService(), SensorEventListener {
                 ).also { it.setReferenceCounted(false); cpuWakeLock = it }
                 // Safety cap; renewed on the next screen-off.
                 wl.acquire(4 * 60 * 60 * 1000L)
-                Log.d("HKAOD", "CPU wake lock acquired (accelerometer gestures)")
+                Log.d("HKAOD", "CPU wake lock acquired for non-wake-up sensors")
             } catch (e: Exception) {
                 Log.w("HKAOD", "CPU wake lock failed: ${e.message}")
             }
@@ -319,21 +248,6 @@ class AODService : AccessibilityService(), SensorEventListener {
             try { cpuWakeLock?.release() } catch (_: Exception) {}
             Log.d("HKAOD", "CPU wake lock released")
         }
-    }
-
-    // ─── Helpers ─────────────────────────────────────────────────
-    private fun resetSensorState() {
-        liftRestStart      = 0L
-        liftMoveStart      = 0L
-        shakeWaveCount     = 0
-        lastShakeWave      = 0L
-        wasMoving          = false
-        isDreaming         = false
-        // Tap-to-Show — a fresh settle is required after every screen change.
-        tapLastTs       = 0L
-        tapQuietSince   = 0L
-        lastTapSpikeAt  = 0L
-        lastTapWakeAt   = 0L
     }
 
     // ─── Lock state ──────────────────────────────────────────────
@@ -348,117 +262,8 @@ class AODService : AccessibilityService(), SensorEventListener {
     // The AOD may only appear while the display is off or the lock screen is
     // up. Once the user has unlocked and is using the phone it must never
     // show (that was the "AOD pops up randomly while unlocked" bug — a lift,
-    // shake, wave or Always-On screen-on could draw it over any app).
+    // shake or Always-On screen-on could draw it over any app).
     private fun canShowAOD(): Boolean = !isDisplayInteractive() || isKeyguardLocked()
-
-    // Full pocket-state reset — only on service (re)connect. The pocket state
-    // itself must survive screen transitions: the phone stays covered even
-    // while the screen turns on/off, and the release must still wake it.
-    private fun resetPocketState() {
-        cancelPocketConfirmation()
-        nearStartTime             = 0L
-        isCovered                 = false
-        lastPocketStateChangeTime = 0L
-    }
-
-    // ─── Pocket confirmation ─────────────────────────────────────
-    // Armed on the "near" event; fires after the sensitivity-adjusted delay
-    // only if the sensor is still covered (nearStartTime untouched) and the
-    // pocket is not yet confirmed. Cancelled as soon as the sensor reports
-    // "far".
-    private fun pocketSensitivity(prefs: android.content.SharedPreferences): Float =
-        prefs.getFloat("pocket_detection_enabled_sens", 3f).coerceIn(1f, 5f)
-
-    private fun pocketConfirmMs(sensitivity: Float): Long =
-        (POCKET_CONFIRM_BASE_MS + ((3f - sensitivity) * POCKET_CONFIRM_STEP_MS).toLong())
-            .coerceIn(500L, 1100L)
-
-    private fun armPocketConfirmation(token: Long, confirmMs: Long) {
-        cancelPocketConfirmation()
-        val r = Runnable {
-            pocketConfirmRunnable = null
-            if (nearStartTime == token && token > 0L && !isCovered) {
-                isCovered = true
-                lastPocketStateChangeTime = System.currentTimeMillis()
-                Log.d("HKAOD", "Pocket confirmed (${confirmMs}ms cover) — removing AOD + locking")
-                removeAODOverlay()
-                lockDevice()
-            }
-        }
-        pocketConfirmRunnable = r
-        pocketHandler.postDelayed(r, confirmMs)
-    }
-
-    private fun cancelPocketConfirmation() {
-        pocketConfirmRunnable?.let { pocketHandler.removeCallbacks(it) }
-        pocketConfirmRunnable = null
-    }
-
-    // ─── Tap-to-Show detection ────────────────────────────────────
-    // Runs on accelerometer samples while the display is off. The phone must
-    // have settled first (tapQuietSince), then a finger tap must produce a
-    // sharp impulse above the fixed threshold. A single tap wakes the screen
-    // and shows the AOD immediately.
-    //
-    // The impulse is measured on the full 3-axis vector against a slow
-    // per-axis baseline (time-constant TAP_BASELINE_TAU_MS). Using only the
-    // magnitude missed taps whose shock is mostly sideways — with the phone
-    // flat, a lateral jolt barely changes |a|.
-    private fun handleTapDetection(x: Float, y: Float, z: Float, now: Long, tsNanos: Long) {
-        if (tapLastTs == 0L) {
-            // First sample after (re)start — seed the baseline with it instead
-            // of 9.8, otherwise the first ~200 ms read as one long "shock".
-            tapBx = x; tapBy = y; tapBz = z
-            tapLastTs = tsNanos
-            tapQuietSince = now
-            return
-        }
-        val dtMs = ((tsNanos - tapLastTs) / 1_000_000f).coerceIn(0.5f, 100f)
-        tapLastTs = tsNanos
-
-        val dx = x - tapBx
-        val dy = y - tapBy
-        val dz = z - tapBz
-        val impulse = sqrt(dx * dx + dy * dy + dz * dz)
-
-        // Time-based low-pass, so it behaves the same at any sample rate.
-        val alpha = 1f - kotlin.math.exp(-dtMs / TAP_BASELINE_TAU_MS)
-        tapBx += dx * alpha
-        tapBy += dy * alpha
-        tapBz += dz * alpha
-
-        if (impulse < TAP_QUIET_LEVEL) {
-            if (tapQuietSince == 0L) tapQuietSince = now
-            return
-        }
-
-        val quietFor = if (tapQuietSince != 0L) now - tapQuietSince else 0L
-        tapQuietSince = 0L
-
-        // Ignore further taps just after a tap wake.
-        if ((now - lastTapWakeAt) <= TAP_IGNORE_MS) return
-
-        // The phone must have been resting (not handled / carried) just before
-        // the shock, and one tap's ringing must not count twice.
-        if (quietFor < TAP_MIN_QUIET_MS || (now - lastTapSpikeAt) <= 120L) return
-
-        if (impulse <= TAP_SPIKE_BASE) {
-            // Logged so the threshold can be tuned from real taps.
-            if (impulse >= 0.45f) {
-                Log.d("HKAOD", "Tap too weak (impulse=%.2f, need >%.2f)".format(impulse, TAP_SPIKE_BASE))
-            }
-            return
-        }
-
-        lastTapSpikeAt = now
-        lastTapWakeAt  = now
-        if (isCovered) {
-            Log.d("HKAOD", "Tap: pocketed — ignored")
-        } else {
-            Log.d("HKAOD", "Single tap (impulse=%.2f) → showing AOD".format(impulse))
-            wakeScreen()
-        }
-    }
 
     // ─── Wake Screen ─────────────────────────────────────────────
     // Sensors call this when they detect a gesture.
@@ -476,6 +281,10 @@ class AODService : AccessibilityService(), SensorEventListener {
             Log.d("HKAOD", "wakeScreen ignored — device unlocked and in use")
             return
         }
+        if (pocketedNow()) {
+            Log.d("HKAOD", "wakeScreen ignored — phone pocketed")
+            return
+        }
         // Gestures are glance gestures: they only act while the display is
         // off (or in Samsung's AOD dream). With the lock screen already on,
         // picking the phone up to unlock must not throw the AOD over it.
@@ -483,7 +292,9 @@ class AODService : AccessibilityService(), SensorEventListener {
             Log.d("HKAOD", "wakeScreen ignored — display already on")
             return
         }
-        lastGestureWakeAt = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
+        if (lastGestureWakeAt > 0 && now - lastGestureWakeAt < 1000L) return
+        lastGestureWakeAt = now
         acquireDisplayWake()
         // A gesture must always reveal the AOD, even if the overlay timed out
         // earlier. startAODOverlay() no-ops when the overlay is already up.
@@ -520,16 +331,9 @@ class AODService : AccessibilityService(), SensorEventListener {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance             = this
-        lastLiftTriggerTime  = 0L
-        lastWaveTriggerTime  = 0L
-        lastShakeTriggerTime = 0L
-        resetSensorState()
-        resetPocketState()
-
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        proximity     = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY)
-        Log.d("HKAOD", "Sensors available: accelerometer=${accelerometer != null} proximity=${proximity?.name} maxRange=${proximity?.maximumRange}")
+        proximity = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY)
 
         telephonyManager = getSystemService(Context.TELEPHONY_SERVICE)
                 as android.telephony.TelephonyManager
@@ -537,31 +341,87 @@ class AODService : AccessibilityService(), SensorEventListener {
         phoneStateListener = object : android.telephony.PhoneStateListener() {
             @Deprecated("Deprecated in Java")
             override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                val previous = callState.value
+                if (state == previous) return
                 callState.value = state
                 when (state) {
-                    android.telephony.TelephonyManager.CALL_STATE_RINGING -> {
+                    TelephonyManager.CALL_STATE_RINGING -> {
                         wasRinging = true
-                        Log.d("HKAOD", "Call state=RINGING — removing AOD")
-                        removeAODOverlay()
+                        lastGestureWakeAt = 0L
+                        AodNotifications.dismiss()
                         stopSensors()
+                        // Leave call waiting and calls while unlocked to the native dialer.
+                        _incomingCall.value = previous != TelephonyManager.CALL_STATE_OFFHOOK &&
+                            settings().getBoolean("ambient_call_intel", true) && canShowAOD()
+                        if (_incomingCall.value) {
+                            if (!isDisplayInteractive() && !pocketedNow()) acquireDisplayWake()
+                            startAODOverlay(force = true)
+                        } else removeAODOverlay()
                     }
-                    android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> {
+                    TelephonyManager.CALL_STATE_OFFHOOK -> {
                         wasRinging = false
-                        Log.d("HKAOD", "Call state=OFFHOOK — removing AOD")
+                        _incomingCall.value = false
                         removeAODOverlay()
                         stopSensors()
                     }
-                    android.telephony.TelephonyManager.CALL_STATE_IDLE -> {
-                        // RINGING → IDLE (without OFFHOOK) means the call was
-                        // never answered. Remember it so the AOD can show it.
+                    TelephonyManager.CALL_STATE_IDLE -> {
+                        val showingCallAod = _incomingCall.value
                         if (wasRinging) missedCallAt.value = System.currentTimeMillis()
                         wasRinging = false
-                        Log.d("HKAOD", "Call ended")
+                        _incomingCall.value = false
+                        removeAODOverlay()
+                        if (showingCallAod) {
+                            // The call AOD screen was up: dismiss to display
+                            // off instead of falling back to the clock page.
+                            // lockDevice() triggers the SCREEN_OFF cycle that
+                            // restarts sensors when the display is off.
+                            if (isDisplayInteractive() && isKeyguardLocked()) lockDevice()
+                        } else if (!displayInteractive) {
+                            checkAndStartAODLogic()
+                            updateCpuWakeLock()
+                        }
                     }
                 }
             }
         }
 
+        listenForCalls()
+
+        // ✅ Register SCREEN_ON, SCREEN_OFF, USER_PRESENT, and dreaming (daydream)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_DREAMING_STARTED)
+            addAction(Intent.ACTION_DREAMING_STOPPED)
+        }
+        registerReceiver(screenStateReceiver, filter)
+        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?.let { _pluggedIn.value = it.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) > 0 }
+        serviceInfo = AccessibilityServiceInfo().apply {
+            eventTypes   = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            flags        = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+        }
+
+        AODKeepAliveService.start(this)
+
+        // The service can restart while the display is already off (app
+        // update, accessibility reconnect, reboot). Without this, gestures
+        // would stay dead until the next screen-off broadcast.
+        displayInteractive = isDisplayInteractive()
+        if (displayInteractive) {
+            startPocketMonitor()
+        } else {
+            checkAndStartAODLogic()
+            updateCpuWakeLock()
+        }
+        scheduleChargingPage()
+        _connected.value = true
+        Log.d("HKAOD", "Accessibility service connected")
+    }
+
+    internal fun listenForCalls() {
         // Registering for call state needs READ_PHONE_STATE. If the user hasn't
         // granted it yet, listen() throws SecurityException — guard so the
         // accessibility service doesn't crash on connect.
@@ -574,51 +434,20 @@ class AODService : AccessibilityService(), SensorEventListener {
         } catch (e: SecurityException) {
             Log.w("HKAOD", "Cannot listen to call state — READ_PHONE_STATE not granted")
         }
+    }
 
-        // ✅ Register SCREEN_ON, SCREEN_OFF, USER_PRESENT, and dreaming (daydream)
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_USER_PRESENT)
-            addAction(Intent.ACTION_DREAMING_STARTED)
-            addAction(Intent.ACTION_DREAMING_STOPPED)
-        }
-        registerReceiver(screenStateReceiver, filter)
-        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        displayInteractive = try {
-            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
-        } catch (_: Exception) { true }
-
-        serviceInfo = AccessibilityServiceInfo().apply {
-            eventTypes   = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-            flags        = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-        }
-
-        AODKeepAliveService.start(this)
-
-        // The service can restart while the display is already off (app
-        // update, accessibility reconnect, reboot). Without this, gestures
-        // would stay dead until the next screen-off broadcast.
-        // Also handle case where device is already dreaming (Stay awake charging).
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val isInteractive = try { pm.isInteractive } catch (_: Exception) { true }
-        displayInteractive = isInteractive
-        // If not interactive, or if charging but screen dimmed (dreaming), start AOD logic
-        if (!isInteractive) {
-            checkAndStartAODLogic()
-            updateCpuWakeLock()
-        } else if (isKeyguardLocked()) {
-            // Screen on at the lock screen — be ready for gestures.
-            // When already unlocked, sensors stay off until the next
-            // screen-off so nothing can pop the AOD up while in use.
-            registerSensors()
-        }
-
-        Log.d("HKAOD", "Accessibility Service Ready — KeepAlive started")
+    override fun onUnbind(intent: Intent?): Boolean {
+        mainHandler.removeCallbacks(chargingWake)
+        _connected.value = false
+        stopSensors()
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(chargingWake)
+        _connected.value = false
+        _incomingCall.value = false
+        callState.value = TelephonyManager.CALL_STATE_IDLE
         super.onDestroy()
         removeAODOverlay()
         @Suppress("DEPRECATION")
@@ -635,14 +464,11 @@ class AODService : AccessibilityService(), SensorEventListener {
     override fun onInterrupt() {}
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    // Device admin lockNow() is the reliable way to turn the display off
-    // (especially on Samsung); the accessibility lock action is the fallback
-    // when the user has not activated the device admin.
     fun lockDevice() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Log.d("HKAOD", "lockDevice → accessibility GLOBAL_ACTION_LOCK_SCREEN")
-            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
-        }
+        // A deliberate screen-off must never trigger the Samsung late-broadcast retry.
+        lastGestureWakeAt = 0L
+        Log.d("HKAOD", "lockDevice → accessibility GLOBAL_ACTION_LOCK_SCREEN")
+        performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
     }
 
     // Called when a gesture-woken AOD times out. Removes the overlay and,
@@ -650,6 +476,7 @@ class AODService : AccessibilityService(), SensorEventListener {
     // glance gesture ends with the screen off instead of a bright lock screen.
     // Never locks a phone that is unlocked (lock-delay grace period).
     fun onAODTimeout() {
+        if (isInCall() || _incomingCall.value || settings().keepChargingPage(pluggedIn.value)) return
         removeAODOverlay()
         if (isDisplayInteractive() && isKeyguardLocked()) {
             Log.d("HKAOD", "AOD timeout → screen off")
@@ -657,10 +484,79 @@ class AODService : AccessibilityService(), SensorEventListener {
         }
     }
 
+    // Notification/call AOD screens never fall back to the clock or music
+    // page on dismissal: the overlay comes down and the display turns off
+    // (a locked screen locks; the SCREEN_OFF cycle restarts sensing).
+    internal fun dismissAlertToScreenOff() {
+        // An alert already cleared by the UI can return directly to the
+        // persistent charging page, without a power-off / wake flicker.
+        if (chargingAllowed() && overlayView != null) return
+        removeAODOverlay()
+        if (isDisplayInteractive() && isKeyguardLocked() && !isInCall()) {
+            Log.d("HKAOD", "Alert dismissed — turning display off")
+            lockDevice()
+        }
+    }
+
+    internal fun canShowArrival(): Boolean =
+        !_incomingCall.value && !isInCall() && canShowAOD() && !pocketedNow() &&
+            (overlayView != null || !isDisplayInteractive())
+
+    internal fun showArrival() {
+        if (!canShowArrival()) {
+            AodNotifications.dismiss()
+            return
+        }
+        if (!isDisplayInteractive()) {
+            lastGestureWakeAt = SystemClock.elapsedRealtime()
+            acquireDisplayWake()
+        }
+        startAODOverlay(force = true)
+    }
+
+    // The native phone UI remains underneath the overlay and handles unsupported calls.
+    internal fun usePhoneApp() {
+        _incomingCall.value = false
+        removeAODOverlay()
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return
+        try {
+            getSystemService(TelecomManager::class.java)?.showInCallScreen(false)
+        } catch (_: SecurityException) {
+            // The default dialer remains available after removing the overlay.
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun respondToCall(answer: Boolean) {
+        if (!_incomingCall.value || callState.value != TelephonyManager.CALL_STATE_RINGING) return
+        val telecom = getSystemService(TelecomManager::class.java)
+        if (telecom == null ||
+            checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) != PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            usePhoneApp()
+            return
+        }
+        var declined = false
+        runCatching {
+            if (telephonyManager?.callState != TelephonyManager.CALL_STATE_RINGING) return@runCatching
+            if (answer) telecom.acceptRingingCall(VideoProfile.STATE_AUDIO_ONLY)
+            else if (telecom.endCall()) {
+                wasRinging = false
+                declined = true
+            }
+        }
+        // Declining dismisses the call AOD straight to display off;
+        // answering hands over to the in-call screen as before.
+        if (declined) dismissAlertToScreenOff() else usePhoneApp()
+    }
+
     private fun isInCall(): Boolean {
+        if (callState.value != TelephonyManager.CALL_STATE_IDLE) return true
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return false
         return try {
-            telephonyManager?.callState != android.telephony.TelephonyManager.CALL_STATE_IDLE
-        } catch (_: Exception) { false }
+            telephonyManager?.callState?.let { it != TelephonyManager.CALL_STATE_IDLE } ?: false
+        } catch (_: SecurityException) { false }
     }
 
     // ─── AOD Logic ────────────────────────────────────────────────
@@ -679,235 +575,169 @@ class AODService : AccessibilityService(), SensorEventListener {
 
         val prefs          = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
         val isAlwaysOn     = prefs.getBoolean("ambient_enabled", false)
-        val isLiftEnabled  = prefs.getBoolean("lift_enabled",    false)
-        val isWaveEnabled  = prefs.getBoolean("wave_enabled",    false)
-        val isShakeEnabled = prefs.getBoolean("shake_enabled",   false)
-        val isPocketEnabled = prefs.getBoolean("pocket_detection_enabled", false)
-
-        Log.d("HKAOD", "checkAOD → alwaysOn=$isAlwaysOn lift=$isLiftEnabled wave=$isWaveEnabled shake=$isShakeEnabled pocket=$isPocketEnabled")
-
         if (isAlwaysOn) {
             // Always-On mode: keep the overlay alive for the whole screen-off
             // period so it is already visible whenever the display wakes.
             startAODOverlay()
         } else {
             // Not always-on: don't leave a Compose overlay alive all night.
-            // A wake gesture — or the default double tap —
+            // A wake gesture
             // re-creates it (see wakeScreen()).
             removeAODOverlay()
         }
 
-        // Double-Tap-to-Show is always on (the setting was removed), so the
-        // accelerometer must be registered regardless of the other gestures.
-        resetSensorState()
         registerSensors()
     }
 
-    // ─── Sensors ─────────────────────────────────────────────────
-    private fun registerSensors() {
-        if (sensorsRegistered) return
-        // Clear any stale registration before (re)registering so the same
-        // listener can never be registered twice.
-        sensorManager.unregisterListener(this)
-        // Accelerometer needs a fast rate (~20ms) — at SENSOR_DELAY_NORMAL (~200ms)
-        // the brief peak of a shake/lift falls between samples and is missed.
-        // It is always registered because double-tap-to-show is always active.
-        accelerometer?.let {
-            // 200 Hz: a finger tap is a 5–15 ms shock, which the old
-            // SENSOR_DELAY_GAME (20 ms) mostly sampled past.
-            sensorManager.registerListener(this, it, ACCEL_SAMPLING_US)
+    // ─── Pocket detection ─────────────────────────────────────────
+    // Global gate: while the proximity sensor stays covered (≥800 ms) the
+    // phone is pocketed — every wake gesture, the AOD overlay and the
+    // notification/call takeovers stay suppressed, and a locked screen locks
+    // off. Taking the phone back out wakes the AOD again. It never runs
+    // while unlocked/in use or during a call (proximity near the ear).
+    private fun pocketEnabled(): Boolean =
+        settings().getBoolean("pocket_detection_enabled", false)
+
+    private fun pocketedNow(): Boolean = pocketEnabled() && pocketDetector?.pocketed == true
+
+    private fun startPocketMonitor() {
+        if (!pocketEnabled() || isInCall()) return
+        if (displayInteractive && !isKeyguardLocked()) return
+        listenForProximity(wave = false)
+    }
+
+    // Both detectors need the same on-change stream, including its first reading.
+    private fun listenForProximity(wave: Boolean) {
+        val sensor = proximity ?: return
+        val pocket = pocketEnabled()
+        if (!pocket && !wave) return
+        if (!proxSubscribed) {
+            if (!subscribe(sensor)) return
+            proxSubscribed = true
         }
-        // Proximity is only needed when a proximity-based gesture is enabled.
-        val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-        val needsProximity = prefs.getBoolean("pocket_detection_enabled", false)
-                || prefs.getBoolean("wave_enabled", false)
-        if (needsProximity) {
-            // Proximity needs UI rate (~60ms) — waves are brief covers
-            // (30-900ms) that SENSOR_DELAY_NORMAL (~200ms) would miss.
-            proximity?.let {
-                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        if (pocket && pocketDetector == null) pocketDetector = PocketDetector(sensor.maximumRange)
+        if (wave && waveDetector == null) waveDetector = WaveDetector(sensor.maximumRange)
+        updateCpuWakeLock()
+    }
+
+    private fun armPocketTimer() {
+        if (pocketConfirmRunnable != null) return
+        val detector = pocketDetector ?: return
+        val runnable = Runnable {
+            pocketConfirmRunnable = null
+            if (!pocketEnabled()) return@Runnable
+            if (detector.checkTimeout(SystemClock.elapsedRealtime()) == PocketEvent.CONFIRMED) {
+                onPocketConfirmed()
             }
         }
-        sensorsRegistered = true
-        Log.d("HKAOD", "Sensors registered (proximity=$needsProximity)")
+        pocketConfirmRunnable = runnable
+        mainHandler.postDelayed(runnable, detector.remainingMs(SystemClock.elapsedRealtime()))
+    }
+
+    private fun cancelPocketTimer() {
+        pocketConfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+        pocketConfirmRunnable = null
+    }
+
+    private fun onPocketConfirmed() {
+        Log.d("HKAOD", "Pocket confirmed — hiding AOD, suppressing wake gestures")
+        removeAODOverlay()
+        // Only ever lock a locked phone; an unlocked/in-use phone is never
+        // locked by pocket detection.
+        if (displayInteractive && isKeyguardLocked() && !isInCall()) {
+            Log.d("HKAOD", "Pocket confirmed on locked screen — locking device")
+            lockDevice()
+        }
+    }
+
+    private fun registerSensors() {
+        if (displayInteractive) return
+        val prefs = settings()
+        val lift = prefs.getBoolean("lift_enabled", false)
+        val shake = prefs.getBoolean("shake_enabled", false)
+        val wave = prefs.getBoolean("wave_enabled", false)
+        if ((lift || shake) && detector == null) {
+            accelerometer?.let { sensor ->
+                if (subscribe(sensor)) {
+                    accelSubscribed = true
+                    detector = MotionDetector(
+                        loadCalibration(prefs, sensor) ?: MotionThresholds(),
+                        lift, shake, prefs.getFloat("shake_enabled_sens", 3f)
+                    )
+                }
+            }
+        }
+        listenForProximity(wave)
+        Log.d("HKAOD", "Gestures lift=$lift shake=$shake wave=$wave pocket=${pocketEnabled()}, " +
+            "listening accelerometer=${detector != null} proximity=$proxSubscribed waveReady=${waveDetector != null}")
+    }
+
+    private fun subscribe(sensor: Sensor): Boolean = try {
+        sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI).also {
+            if (!it) Log.w("HKAOD", "Unable to register ${sensor.name}")
+        }
+    } catch (error: SecurityException) {
+        Log.w("HKAOD", "Sensor access denied for ${sensor.name}", error)
+        false
     }
 
     private fun stopSensors() {
-        // No more proximity events will arrive — drop any in-flight pocket
-        // measurement so a stale near event can't confirm a "pocket" later.
-        cancelPocketConfirmation()
-        nearStartTime = 0L
+        cancelPocketTimer()
+        if (detector == null && waveDetector == null && !accelSubscribed && !proxSubscribed) return
         sensorManager.unregisterListener(this)
-        sensorsRegistered = false
-        Log.d("HKAOD", "Sensors stopped")
+        detector = null
+        waveDetector = null
+        accelSubscribed = false
+        proxSubscribed = false
+        // pocketDetector/pocketed intentionally survive (see field comment);
+        // the confirmation timer is dropped so a stale near can't confirm.
+        updateCpuWakeLock()
     }
 
-    override fun onSensorChanged(event: SensorEvent) {
-        if (!sensorsRegistered) return
+    private fun handleProximity(distance: Float) {
+        if (!proxSubscribed || !distance.isFinite() || distance < 0f) return
+        // Samsung Ear Hover sometimes reports a zero or unrelated timestamp on
+        // release. Use the same monotonic clock as the pocket timer for both edges.
+        val now = SystemClock.elapsedRealtime()
+        val pocket = pocketDetector?.takeIf { pocketEnabled() }
+        val wave = waveDetector?.takeUnless { displayInteractive }
+        val event = pocket?.detect(distance, now)
+        if (pocket != null && pocket.covering && !pocket.pocketed) armPocketTimer()
+        else cancelPocketTimer()
 
-        val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
-        val now   = System.currentTimeMillis()
-
-        // ══ PROXIMITY — pocket detection + wave to wake ══
-        if (event.sensor.type == Sensor.TYPE_PROXIMITY) {
-            val pocketDetection = prefs.getBoolean("pocket_detection_enabled", false)
-            val waveEnabled     = prefs.getBoolean("wave_enabled", false)
-
-            if (!pocketDetection && !waveEnabled) return
-
-            val maxRange = proximity?.maximumRange ?: 5f
-            // Pocket Detection has a 1..5 proximity-sensitivity range in its
-            // settings screen. Higher values make the sensor easier to cover
-            // AND confirm a pocket sooner:
-            //   threshold: 1 → 45% of max range, 3 → 70%, 5 → 95%
-            //   confirm:   1 → 1100 ms, 3 → 800 ms, 5 → 500 ms
-            // Wave-to-Wake keeps the original 70% threshold.
-            val sensitivity = pocketSensitivity(prefs)
-            val confirmMs   = pocketConfirmMs(sensitivity)
-            val nearThreshold = if (maxRange > 0f) {
-                if (pocketDetection) {
-                    maxRange * (0.45f + (sensitivity - 1f) * 0.125f)
-                } else {
-                    maxRange * 0.70f
-                }
-            } else 1f
-            val isNear = event.values[0] < nearThreshold
-
-            if (isNear) {
-                // The sensor only reports state *changes* — this single "near"
-                // event is all we get until it is uncovered. Start (or resume)
-                // tracking and arm the delayed pocket confirmation.
-                if (nearStartTime == 0L) {
-                    nearStartTime = now
-                    Log.d(
-                        "HKAOD",
-                        "Proximity near (value=%.2f, threshold=%.2f, sens=%.1f, confirm=${confirmMs}ms)"
-                            .format(event.values[0], nearThreshold, sensitivity)
-                    )
-                    if (pocketDetection && !isCovered) {
-                        armPocketConfirmation(now, confirmMs)
-                    }
-                }
-            } else {
-                // Cover ended. Cancel a pending pocket confirmation and
-                // measure how long the sensor stayed covered.
-                cancelPocketConfirmation()
-                val hadNear      = nearStartTime > 0L
-                val nearDuration = if (hadNear) now - nearStartTime else 0L
-                nearStartTime = 0L
-                if (hadNear) {
-                    Log.d(
-                        "HKAOD",
-                        "Proximity far (value=%.2f, covered=${nearDuration}ms)"
-                            .format(event.values[0])
-                    )
-                }
-
-                // ── Pocket released ──
-                // isCovered is true only after the confirmation delay, so a
-                // wave/tap never triggers this branch.
-                if (pocketDetection && isCovered) {
-                    isCovered = false
-                    if (hadNear && (now - lastPocketStateChangeTime) > 1000L) {
-                        lastPocketStateChangeTime = now
-                        Log.d("HKAOD", "Pocket released — waking screen + AOD")
-                        wakeScreen()
-                    }
-                } else if (isCovered) {
-                    // Pocket detection is off now — just drop the stale state.
-                    isCovered = false
-                }
-
-                // ── Wave to wake ──
-                // Any cover shorter than the pocket-confirmation delay is a
-                // wave. With pocket detection on, the upper bound follows the
-                // sensitivity so a cover that would have locked is never also
-                // treated as a wave.
-                val waveMaxMs = if (pocketDetection) (confirmMs - 50L) else WAVE_MAX_MS
-                if (waveEnabled && hadNear && nearDuration in 30L..waveMaxMs
-                    && (now - lastWaveTriggerTime) > 1500L) {
-                    lastWaveTriggerTime = now
-                    Log.d("HKAOD", "Wave → waking screen (near=${nearDuration}ms, max=${waveMaxMs}ms)")
+        // Always consume the far edge, even if a pocket release owns the wake.
+        val gesture = wave?.detect(distance, now)
+        Log.d("HKAOD", "Proximity distance=$distance waveReady=${wave != null} pocket=$event")
+        when {
+            event == PocketEvent.CONFIRMED -> onPocketConfirmed()
+            event == PocketEvent.RELEASED -> {
+                if (pocket.shouldWakeOnRelease(wave != null) && !isInCall()) {
+                    Log.d("HKAOD", "Pocket released after ${pocket.lastCoverMs}ms — waking AOD")
                     wakeScreen()
                 }
             }
+            gesture == Gesture.WAVE -> {
+                Log.d("HKAOD", "Wake gesture: $gesture")
+                wakeScreen()
+            }
         }
+    }
 
-        // ══ ACCELEROMETER — lift + shake to wake screen ══
-        if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-            val x = event.values[0]
-            val y = event.values[1]
-            val z = event.values[2]
-
-            // Total acceleration magnitude. At rest this is exactly ~9.8
-            // (gravity) in ANY orientation, so it needs no per-axis baseline.
-            val magnitude = sqrt((x * x + y * y + z * z).toDouble()).toFloat()
-
-            // ── Double Tap to Show ──
-            // Always on — the old setting was removed. Only meaningful while
-            // the display is really off, and skipped in a confirmed pocket
-            // (nothing to see in there).
-            if (!displayInteractive && !isCovered && prefs.getBoolean("tap_enabled", true)) {
-                handleTapDetection(x, y, z, now, event.timestamp)
+    override fun onSensorChanged(event: SensorEvent) {
+        val values = event.values
+        val now = event.timestamp / 1_000_000L
+        when (event.sensor.type) {
+            // Pocket monitoring can run while display is on (locked AOD), so
+            // proximity is not gated on displayInteractive here; the gesture
+            // detectors below stay screen-off only, as before.
+            Sensor.TYPE_PROXIMITY -> handleProximity(values[0])
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (displayInteractive) return
+                val gesture = detector?.detect(values[0], values[1], values[2], now) ?: return
+                Log.d("HKAOD", "Wake gesture: $gesture")
+                wakeScreen()
             }
-
-            // ── Lift to Wake Screen ──
-            // Phone must rest (magnitude ≈ gravity) for ≥600ms, then the
-            // magnitude must deviate from gravity and STAY deviated for
-            // ≥250ms (a sustained pick-up, not a bump).
-            if (prefs.getBoolean("lift_enabled", false)) {
-                val liftMoving = abs(magnitude - GRAVITY) > 1.6f
-
-                if (!liftMoving) {
-                    if (liftRestStart == 0L) liftRestStart = now
-                    liftMoveStart = 0L
-                } else if (liftRestStart > 0L && (now - liftRestStart) >= 600L) {
-                    if (liftMoveStart == 0L) liftMoveStart = now
-                    if ((now - liftMoveStart) >= 250L
-                        && (now - lastLiftTriggerTime) > 2000L) {
-                        lastLiftTriggerTime = now
-                        liftRestStart       = 0L
-                        liftMoveStart       = 0L
-                        Log.d("HKAOD", "Lift → wake (mag=$magnitude)")
-                        if (!isCovered) wakeScreen()
-                    }
-                } else {
-                    // Movement before a proper rest period — start over
-                    liftRestStart = 0L
-                    liftMoveStart = 0L
-                }
-            }
-
-            // ── Shake to Wake Screen ──
-            // A shake alternates moving/resting rapidly (magnitude crosses
-            // the gravity baseline at each reversal). Count each rest→move
-            // transition as one wave; ≥3 waves inside a burst = shake.
-            // Sensitivity maps the moving threshold: sens1→2.5, sens5→1.3.
-            if (prefs.getBoolean("shake_enabled", false)) {
-                val shakeSens = prefs.getFloat("shake_enabled_sens", 3f).coerceIn(1f, 5f)
-                val shakeMoving = abs(magnitude - GRAVITY) > (2.8f - shakeSens * 0.3f)
-
-                // At 200 Hz the magnitude can jitter across the threshold
-                // within one swing — require 120 ms between counted waves.
-                if (shakeMoving && !wasMoving && (now - lastShakeWave) >= 120L) {
-                    // New wave — restart the burst counter if it went stale
-                    if (shakeWaveCount == 0 || (now - lastShakeWave) > 900L) {
-                        shakeWaveCount = 1
-                    } else {
-                        shakeWaveCount++
-                    }
-                    lastShakeWave = now
-
-                    if (shakeWaveCount >= 3
-                        && (now - lastShakeTriggerTime) > 1500L) {
-                        lastShakeTriggerTime = now
-                        shakeWaveCount       = 0
-                        Log.d("HKAOD", "Shake → wake (waves=3, sens=$shakeSens)")
-                        if (!isCovered) wakeScreen()
-                    }
-                }
-                wasMoving = shakeMoving
-            }
+            else -> Unit
         }
     }
 
@@ -915,6 +745,10 @@ class AODService : AccessibilityService(), SensorEventListener {
     // `force` is used only by wakeScreen(), which already checked
     // canShowAOD() before turning the display on.
     fun startAODOverlay(force: Boolean = false) {
+        if (pocketedNow()) {
+            Log.d("HKAOD", "startAODOverlay skipped — phone pocketed")
+            return
+        }
         if (!force && !canShowAOD()) {
             Log.d("HKAOD", "startAODOverlay skipped — device unlocked")
             return
@@ -943,11 +777,10 @@ class AODService : AccessibilityService(), SensorEventListener {
             ).apply {
                 gravity          = Gravity.TOP or Gravity.START
 
+                screenBrightness = settings().aodBrightness()
                 buttonBrightness = 0f
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
 
             val lifecycleOwner = OverlayLifecycleOwner().also {
@@ -959,20 +792,26 @@ class AODService : AccessibilityService(), SensorEventListener {
 
             // Persistent only when the dashboard's "Always On" mode is on.
             // Otherwise the overlay times out so it doesn't stay stuck.
-            // The timeout only dismisses the AOD (revealing the lock screen);
-            // it must NOT lock the device, because a wake gesture or the
-            // default double tap was meant to let the user glance at the AOD.
             val prefs = getSharedPreferences("HKAOD_PREFS", MODE_PRIVATE)
             val isAlwaysOn = prefs.getBoolean("ambient_enabled", false)
 
+            // In glance mode the AOD timer owns dismissal. The lock screen's
+            // shorter idle timer otherwise cuts off alerts and mid-page swipes.
+            if (!isAlwaysOn && !_incomingCall.value) {
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            }
             val composeView = ComposeView(this).apply {
+                keepScreenOn = prefs.keepChargingPage(pluggedIn.value)
                 setViewTreeLifecycleOwner(lifecycleOwner)
                 setViewTreeViewModelStoreOwner(lifecycleOwner)
                 setViewTreeSavedStateRegistryOwner(lifecycleOwner)
                 setContent {
                     AODOverlayScreen(
                         isAlwaysOn    = isAlwaysOn,
-                        onDismiss     = { removeAODOverlay() },
+                        onDismiss     = {
+                            mainHandler.removeCallbacks(chargingWake)
+                            removeAODOverlay()
+                        },
                         onTimeout     = { onAODTimeout() }
                     )
                 }
@@ -987,7 +826,7 @@ class AODService : AccessibilityService(), SensorEventListener {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     composeView.windowInsetsController?.hide(android.view.WindowInsets.Type.systemBars())
                 }
-                Log.d("HKAOD", "AOD Overlay addView SUCCESS")
+                Log.d("HKAOD", "AOD Overlay addView SUCCESS brightness=${params.screenBrightness} chargingAlways=${composeView.keepScreenOn}")
             } catch (e: Exception) {
                 Log.e("HKAOD", "addView FAILED: ${e.message}")
                 overlayView           = null
@@ -998,6 +837,7 @@ class AODService : AccessibilityService(), SensorEventListener {
 
     // ─── Overlay Remove ──────────────────────────────────────────
     fun removeAODOverlay() {
+        AodNotifications.endSession()
         Handler(Looper.getMainLooper()).post {
             val view = overlayView ?: run {
                 Log.d("HKAOD", "removeAODOverlay — nothing to remove")
@@ -1019,39 +859,8 @@ class AODService : AccessibilityService(), SensorEventListener {
     }
 
     // ─── Notification Listener ───────────────────────────────────
-    class AODNotificationListener : NotificationListenerService() {
-        override fun onNotificationPosted(sbn: StatusBarNotification) {
-            // Never mirror our own (foreground-service) notification, group
-            // summaries or other ongoing/system entries on the AOD.
-            if (sbn.packageName == packageName) return
-            val n = sbn.notification ?: return
-            if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
-            if (n.flags and Notification.FLAG_ONGOING_EVENT != 0) return
-            if (n.flags and Notification.FLAG_FOREGROUND_SERVICE != 0) return
-
-            val extras = n.extras
-            // Titles/bodies are CharSequences (often SpannedString) — calling
-            // getString() throws ClassCastException on those.
-            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
-            if (title.isNullOrEmpty()) return
-            val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
-                ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
-                ?: ""
-
-            val notif = AODNotification(sbn.id, title, body, sbn.packageName)
-            val current = NotificationRepository.notifications.value.toMutableList()
-            current.removeAll { it.key == notif.key }
-            current.add(0, notif)
-            NotificationRepository.update(current.take(8))
-        }
-
-        override fun onNotificationRemoved(sbn: StatusBarNotification) {
-            val key = "${sbn.packageName}/${sbn.id}"
-            NotificationRepository.update(
-                NotificationRepository.notifications.value.filter { it.key != key }
-            )
-        }
-    }
+    // Keep the component name so existing notification access survives the update.
+    class AODNotificationListener : AodListener()
 }
 
 // ─── OverlayLifecycleOwner ───────────────────────────────────────

@@ -8,45 +8,48 @@ import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
 // Clock style options — add as many font families as you want here
-enum class ClockStyle(val label: String) {
-    STYLE_1("Super"),   // hkFontFamily  (hksuper)
-    STYLE_2("JJK"),     // hkFontFamily2 (hkjjk)
-    STYLE_3("Exo"),     // hkFontFamily3 (hkexo)
-    STYLE_4("Firelest"),
-    STYLE_5("High"),
-    STYLE_6("Rocky"),
+enum class ClockStyle(val label: String, val resource: Int) {
+    STYLE_1("Super", R.font.hksuper),
+    STYLE_2("JJK", R.font.hkjjk),
+    STYLE_3("Exo", R.font.hkexo),
+    STYLE_4("Firelest", R.font.firlest),
+    STYLE_5("High", R.font.higher),
+    STYLE_6("Rocky", R.font.rocky),
 
     // Appended bundled-font presets (res/font). Alphabetical.
-    STYLE_7("Aclonica"),
-    STYLE_8("Amarante"),
-    STYLE_9("Bariol"),
-    STYLE_10("Cagliostro"),
-    STYLE_11("Comfortaa"),
-    STYLE_12("Comic Sans"),
-    STYLE_13("Coolstory"),
-    STYLE_14("Dot Matrix"),
-    STYLE_15("Fluid Sans"),
-    STYLE_16("Gear Tinkerbell"),
-    STYLE_17("Google Sans"),
-    STYLE_18("HarmonyOS Sans"),
-    STYLE_19("Inter"),
-    STYLE_20("JetBrains Mono"),
-    STYLE_21("LG Smart Gothic"),
-    STYLE_22("Linotte"),
-    STYLE_23("Manrope"),
-    STYLE_24("Montserrat"),
-    STYLE_25("Ndot"),
-    STYLE_26("Ndot 57"),
-    STYLE_27("OnePlus Slate"),
-    STYLE_28("OPPO Sans"),
-    STYLE_29("OP Sans"),
-    STYLE_30("Roboto"),
-    STYLE_31("Rosemary"),
-    STYLE_32("Samsung One"),
-    STYLE_33("Slate"),
-    STYLE_34("Sony Sketch"),
-    STYLE_35("Storopia"),
-    STYLE_36("Surfer"),
+    STYLE_7("Aclonica", R.font.aclonica),
+    STYLE_8("Amarante", R.font.amarante),
+    STYLE_9("Bariol", R.font.bariol),
+    STYLE_10("Cagliostro", R.font.cagliostro),
+    STYLE_11("Comfortaa", R.font.comfortaa),
+    STYLE_12("Comic Sans", R.font.comic_sans),
+    STYLE_13("Coolstory", R.font.coolstory),
+    STYLE_14("Dot Matrix", R.font.dotmatrix_bold),
+    STYLE_15("Fluid Sans", R.font.fluidsans),
+    STYLE_16("Gear Tinkerbell", R.font.geartinkerbell),
+    STYLE_17("Google Sans", R.font.googlesans),
+    STYLE_18("HarmonyOS Sans", R.font.harmonyos_sans),
+    STYLE_19("Inter", R.font.intervariable),
+    STYLE_20("JetBrains Mono", R.font.jetbrainsmono),
+    STYLE_21("LG Smart Gothic", R.font.lgsmartgothic),
+    STYLE_22("Linotte", R.font.linotte),
+    STYLE_23("Manrope", R.font.manrope),
+    STYLE_24("Montserrat", R.font.montserrat),
+    STYLE_25("Ndot", R.font.ndot),
+    STYLE_26("Ndot 57", R.font.ndot57),
+    STYLE_27("OnePlus Slate", R.font.oneplusslate),
+    STYLE_28("OPPO Sans", R.font.opposans),
+    STYLE_29("OP Sans", R.font.opsans),
+    STYLE_30("Roboto", R.font.roboto),
+    STYLE_31("Rosemary", R.font.rosemary),
+    STYLE_32("Samsung One", R.font.samsungone),
+    STYLE_33("Slate", R.font.slate_from_op),
+    STYLE_34("Sony Sketch", R.font.sonysketch),
+    STYLE_35("Storopia", R.font.storopia),
+    STYLE_36("Surfer", R.font.surfer);
+
+    // Use a single regular face so Compose can synthesize bold for static fonts.
+    val family: FontFamily by lazy { FontFamily(Font(resource)) }
 }
 
 object ClockStyleRepository {
@@ -174,43 +177,5 @@ object ClockStyleRepository {
     private fun Context.prefs() =
         getSharedPreferences("HKAOD_PREFS", Context.MODE_PRIVATE)
 
-    // Map enum → your existing FontFamily declarations in MainActivity.kt
-    fun fontFamilyFor(style: ClockStyle): FontFamily = when (style) {
-        ClockStyle.STYLE_1 -> hkFontFamily
-        ClockStyle.STYLE_2 -> hkFontFamily2
-        ClockStyle.STYLE_3 -> hkFontFamily3
-        ClockStyle.STYLE_4 -> hkFontFamily4
-        ClockStyle.STYLE_5 -> hkFontFamily5
-        ClockStyle.STYLE_6 -> hkFontFamily6
-        ClockStyle.STYLE_7 -> hkFontFamily7
-        ClockStyle.STYLE_8 -> hkFontFamily8
-        ClockStyle.STYLE_9 -> hkFontFamily9
-        ClockStyle.STYLE_10 -> hkFontFamily10
-        ClockStyle.STYLE_11 -> hkFontFamily11
-        ClockStyle.STYLE_12 -> hkFontFamily12
-        ClockStyle.STYLE_13 -> hkFontFamily13
-        ClockStyle.STYLE_14 -> hkFontFamily14
-        ClockStyle.STYLE_15 -> hkFontFamily15
-        ClockStyle.STYLE_16 -> hkFontFamily16
-        ClockStyle.STYLE_17 -> hkFontFamily17
-        ClockStyle.STYLE_18 -> hkFontFamily18
-        ClockStyle.STYLE_19 -> hkFontFamily19
-        ClockStyle.STYLE_20 -> hkFontFamily20
-        ClockStyle.STYLE_21 -> hkFontFamily21
-        ClockStyle.STYLE_22 -> hkFontFamily22
-        ClockStyle.STYLE_23 -> hkFontFamily23
-        ClockStyle.STYLE_24 -> hkFontFamily24
-        ClockStyle.STYLE_25 -> hkFontFamily25
-        ClockStyle.STYLE_26 -> hkFontFamily26
-        ClockStyle.STYLE_27 -> hkFontFamily27
-        ClockStyle.STYLE_28 -> hkFontFamily28
-        ClockStyle.STYLE_29 -> hkFontFamily29
-        ClockStyle.STYLE_30 -> hkFontFamily30
-        ClockStyle.STYLE_31 -> hkFontFamily31
-        ClockStyle.STYLE_32 -> hkFontFamily32
-        ClockStyle.STYLE_33 -> hkFontFamily33
-        ClockStyle.STYLE_34 -> hkFontFamily34
-        ClockStyle.STYLE_35 -> hkFontFamily35
-        ClockStyle.STYLE_36 -> hkFontFamily36
-    }
+    fun fontFamilyFor(style: ClockStyle): FontFamily = style.family
 }

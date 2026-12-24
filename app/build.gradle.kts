@@ -4,6 +4,16 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Release signing from signing/key.properties (local only, gitignored).
+// Without that file the release build stays unsigned, as before.
+import java.util.Properties
+
+val signingProps = Properties().apply {
+    val propsFile = rootProject.file("signing/key.properties")
+    if (propsFile.exists()) propsFile.inputStream().use { load(it) }
+}
+val hasSigningProps = signingProps.getProperty("storeFile") != null
+
 android {
     namespace = "com.hktamizhan.hkaod"
     compileSdk = 35
@@ -25,8 +35,8 @@ android {
         applicationId = "com.hktamizhan.hkaod"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -55,8 +65,20 @@ android {
 //        }
 //    }
 
+    signingConfigs {
+        if (hasSigningProps) {
+            create("release") {
+                storeFile = file(signingProps.getProperty("storeFile"))
+                storePassword = signingProps.getProperty("storePassword")
+                keyAlias = signingProps.getProperty("keyAlias")
+                keyPassword = signingProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasSigningProps) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -72,9 +94,8 @@ android {
         jvmTarget = "1.8"
     }
     lint {
-        disable += "NullSafeMutableLiveData"
-        checkReleaseBuilds = false
-        abortOnError = false
+        checkReleaseBuilds = true
+        abortOnError = true
     }
 }
 
